@@ -3,15 +3,14 @@ import threading
 import urllib.parse
 import urllib.request
 from base_plugin import BasePlugin, HookResult, HookStrategy
-from client_utils import run_on_queue
+from client_utils import send_text, run_on_queue
 from ui.settings import Header, Switch, Input
-from org.telegram.messenger import SendMessagesHelper, UserConfig
 
 __id__ = "smart_text_helper"
 __name__ = "Smart Translator & Punctuation"
-__description__ = "Быстрый перевод (.pr) и исправление запятых/ошибок (.mr) без лагов."
+__description__ = "Команда .pr переводит на английский, а .mr расставляет запятые и исправляет ошибки."
 __author__ = "CustomPlugin"
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 __icon__ = "exteraPlugins/0"
 __min_version__ = "11.9.0"
 
@@ -32,7 +31,7 @@ class SmartTextHelperPlugin(BasePlugin):
                 key="target_lang",
                 text="Язык перевода для .pr",
                 default="en",
-                subtext="По умолчанию en (английский). Можно указать de, es, fr и др."
+                subtext="По умолчанию en (английский). Можно указать de, es, fr"
             ),
             Switch(
                 key="enable_mr",
@@ -43,20 +42,22 @@ class SmartTextHelperPlugin(BasePlugin):
         ]
 
     def on_send_message_hook(self, account, params):
-        msg = getattr(params, "message", "")
-        if not isinstance(msg, str) or not msg.strip():
+        msg = getattr(params, "message", None)
+        if not isinstance(msg, str):
             return HookResult()
 
         text = msg.strip()
+        if not text:
+            return HookResult()
+
         lower = text.lower()
         peer_id = getattr(params, "peer", 0)
         reply_to = getattr(params, "replyToMsg", None)
-        reply_top = getattr(params, "replyToTopMsg", None)
 
         mode = None
         raw_text = ""
 
-        # Проверяем команду .pr
+        # Команда .pr
         if self.get_setting("enable_pr", True):
             if lower.startswith(".pr "):
                 mode = "translate"
@@ -65,7 +66,7 @@ class SmartTextHelperPlugin(BasePlugin):
                 mode = "translate"
                 raw_text = text[:-4].strip()
 
-        # Проверяем команду .mr
+        # Команда .mr
         if not mode and self.get_setting("enable_mr", True):
             if lower.startswith(".mr "):
                 mode = "grammar"
@@ -74,79 +75,66 @@ class SmartTextHelperPlugin(BasePlugin):
                 mode = "grammar"
                 raw_text = text[:-4].strip()
 
-        if mode and raw_text:
-            self._process_in_background(account, peer_id, raw_text, mode, reply_to, reply_top)
+        if mode and raw_text and peer_id:
+            self._handle_async(peer_id, raw_text, mode, reply_to)
             return HookResult(strategy=HookStrategy.CANCEL)
 
         return HookResult()
 
-    def _process_in_background(self, account, peer_id, raw_text, mode, reply_to, reply_top):
+    def _handle_async(self, peer_id, raw_text, mode, reply_to):
         def worker():
-            final_text = raw_text
+            result_text = raw_text
             try:
                 if mode == "translate":
                     target = self.get_setting("target_lang", "en").strip() or "en"
-                    final_text = self._translate_google(raw_text, target)
+                    result_text = self._translate(raw_text, target)
                 elif mode == "grammar":
-                    final_text = self._fix_grammar_lt(raw_text)
+                    result_text = self._fix_grammar(raw_text)
             except Exception:
-                final_text = raw_text
+                result_text = raw_text
 
-            # Отправляем сообщение через нативный хелпер в главном потоке клиента
-            def send_native():
-                try:
-                    helper = SendMessagesHelper.getInstance(account)
-                    send_params = SendMessagesHelper.SendMessageParams.of(
-                        final_text,
-                        peer_id,
-                        reply_to,
-                        reply_top,
-                        None,
-                        True,
-                        None,
-                        None,
-                        None,
-                        True,
-                        0,
-                        None,
-                        False
-                    )
-                    helper.sendMessage(send_params)
-                except Exception:
-                    pass
+            def send_now():
+                if reply_to:
+                    send_text(peer_id, result_text, replyToMsg=reply_to)
+                else:
+                    send_text(peer_id, result_text)
 
-            run_on_queue(send_native)
+            run_on_queue(send_now)
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _translate_google(self, text, target_lang="en"):
-        encoded = urllib.parse.quote(text)
-        url = f"https://googleapis.com{target_lang}&dt=t&q={encoded}"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=4) as resp:
+    def _translate(self, text, target_lang):
+        q = urllib.parse.quote(text)
+        host = "https://googleapis.com"
+        path = f"/translate_a/single?client=gtx&sl=auto&tl={target_lang}&dt=t&q={q}"
+        req = urllib.request.Request(
+            f"https://{host}{path}",
+            headers={"User-Agent": "Mozilla/5.0"}
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             return "".join(part[0] for part in data[0] if part[0])
 
-    def _fix_grammar_lt(self, text):
+    def _fix_grammar(self, text):
         if text and text[0].islower():
             text = text[0].upper() + text[1:]
 
-        url = "https://languagetool.org"
+        host = "api.languagetool.org"
+        path = "/v2/check"
         payload = urllib.parse.urlencode({
             "text": text,
             "language": "ru-RU"
         }).encode("utf-8")
 
         req = urllib.request.Request(
-            url,
+            f"https://{host}{path}",
             data=payload,
             headers={
                 "User-Agent": "Mozilla/5.0",
                 "Content-Type": "application/x-www-form-urlencoded"
             }
         )
-
-        with urllib.request.urlopen(req, timeout=4) as resp:
+        with urllib.request.urlopen(req, timeout=5) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             matches = data.get("matches", [])
 
@@ -160,7 +148,6 @@ class SmartTextHelperPlugin(BasePlugin):
                 length = match["length"]
                 corrected = corrected[:offset] + best + corrected[offset + length:]
 
-            # Добавляем точку в конце, если нет знака препинания
             if corrected and corrected[-1] not in ".!?…":
                 corrected += "."
 
