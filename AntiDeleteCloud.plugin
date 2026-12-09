@@ -1,0 +1,120 @@
+import time
+from base_plugin import BasePlugin, HookResult, HookStrategy
+from client_utils import send_request, get_messages_controller, get_messages_storage, get_user_config
+from ui.settings import Header, Switch
+from org.telegram.tgnet import TLRPC
+
+__id__ = "anti_delete_cloud"
+__name__ = "Anti-Delete to Saved"
+__description__ = "Перехватывает удаленные сообщения и пересылает их текст в Избранное."
+__author__ = "CustomPlugin"
+__version__ = "1.0.0"
+__icon__ = "exteraPlugins/0"
+__min_version__ = "11.9.0"
+
+class AntiDeleteCloudPlugin(BasePlugin):
+    def __init__(self):
+        super().__init__()
+        self.msg_cache = {}
+
+    def on_plugin_load(self):
+        # Перехватываем входящие обновления от серверов Telegram
+        self.add_hook("TL_updates")
+        self.add_hook("TL_updateShort")
+        self.add_hook("TL_updateShortMessage")
+        self.add_hook("TL_updateShortChatMessage")
+
+    def create_settings(self):
+        return [
+            Header(text="Настройки анти-удаления"),
+            Switch(
+                key="enabled",
+                text="Сохранять удаленные в Избранное",
+                default=True,
+                subtext="Автоматически отправлять копию удаленного текста себе"
+            ),
+            Switch(
+                key="ignore_self",
+                text="Игнорировать мои удаления",
+                default=True,
+                subtext="Не сохранять сообщения, которые удалили вы сами"
+            )
+        ]
+
+    def on_update_hook(self, update_name, update):
+        if not self.get_setting("enabled", True):
+            return HookResult()
+
+        try:
+            # Кэшируем входящие новые сообщения
+            if update_name in ("TL_updateShortMessage", "TL_updateShortChatMessage"):
+                msg_id = getattr(update, "id", 0)
+                text = getattr(update, "message", "")
+                from_id = getattr(update, "user_id", 0) or getattr(update, "from_id", 0)
+                if msg_id and text:
+                    self.msg_cache[msg_id] = (from_id, text)
+
+            # Обрабатываем пакеты updates
+            elif update_name == "TL_updates" and hasattr(update, "updates"):
+                updates_list = update.updates
+                for i in range(updates_list.size()):
+                    upd = updates_list.get(i)
+                    upd_class = upd.getClass().getSimpleName()
+
+                    # Сохраняем в кэш новые сообщения
+                    if upd_class in ("TL_updateNewMessage", "TL_updateNewChannelMessage"):
+                        msg = getattr(upd, "message", None)
+                        if msg and getattr(msg, "message", ""):
+                            sender = 0
+                            if getattr(msg, "from_id", None):
+                                sender = getattr(msg.from_id, "user_id", 0)
+                            self.msg_cache[msg.id] = (sender, msg.message)
+
+                    # Перехватываем удаление сообщений
+                    elif upd_class in ("TL_updateDeleteMessages", "TL_updateDeleteChannelMessages"):
+                        if hasattr(upd, "messages"):
+                            for j in range(upd.messages.size()):
+                                del_id = upd.messages.get(j)
+                                self._handle_deleted(del_id)
+        except Exception:
+            pass
+
+        return HookResult()
+
+    def _handle_deleted(self, msg_id):
+        if msg_id not in self.msg_cache:
+            return
+
+        sender_id, text = self.msg_cache.pop(msg_id)
+        my_id = get_user_config().getClientUserId()
+
+        if self.get_setting("ignore_self", True) and sender_id == my_id:
+            return
+
+        mc = get_messages_controller()
+        sender_name = "Неизвестный пользователь"
+        if sender_id > 0:
+            user = mc.getUser(sender_id)
+            if user:
+                fname = getattr(user, "first_name", "") or ""
+                lname = getattr(user, "last_name", "") or ""
+                uname = f" (@{user.username})" if getattr(user, "username", None) else ""
+                sender_name = f"{fname} {lname}{uname}".strip()
+
+        report = (
+            f"🗑 **Удаленное сообщение**\n"
+            f"👤 **От кого:** {sender_name} (`{sender_id}`)\n"
+            f"💬 **Текст:**\n{text}"
+        )
+
+        self._send_to_saved(report)
+
+    def _send_to_saved(self, text):
+        try:
+            req = TLRPC.TL_messages_sendMessage()
+            req.peer = TLRPC.TL_inputPeerSelf()
+            req.message = text
+            req.random_id = int(time.time() * 1000000)
+            send_request(req, lambda response, error: None)
+        except Exception:
+            pass
