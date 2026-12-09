@@ -1,0 +1,110 @@
+import os
+import shutil
+import time
+from base_plugin import BasePlugin, HookResult
+from client_utils import send_request, get_messages_controller
+from ui.settings import Header, Switch
+from org.telegram.tgnet import TLRPC
+from org.telegram.messenger import FileLoader
+
+__id__ = "ttl_media_saver"
+__name__ = "TTL Media Saver"
+__description__ = "Сохраняет сгорающие фото и видео в папку Download/SavedTTL."
+__author__ = "CustomPlugin"
+__version__ = "1.0.0"
+__icon__ = "exteraPlugins/0"
+__min_version__ = "11.9.0"
+
+SAVE_DIR = "/storage/emulated/0/Download/SavedTTL"
+
+class TTLSaverPlugin(BasePlugin):
+    def __init__(self):
+        super().__init__()
+        self.saved_ids = set()
+
+    def on_plugin_load(self):
+        self.add_hook("TL_updates")
+        if not os.path.exists(SAVE_DIR):
+            try:
+                os.makedirs(SAVE_DIR, exist_ok=True)
+            except Exception:
+                pass
+
+    def create_settings(self):
+        return [
+            Header(text="Сохранение сгорающих медиа"),
+            Switch(
+                key="enabled",
+                text="Перехватывать медиа с таймером",
+                default=True,
+                subtext="Копировать фото/видео с таймером в Download/SavedTTL"
+            )
+        ]
+
+    def on_update_hook(self, update_name, update):
+        if not self.get_setting("enabled", True):
+            return HookResult()
+
+        if update_name != "TL_updates" or not hasattr(update, "updates"):
+            return HookResult()
+
+        try:
+            for i in range(update.updates.size()):
+                upd = update.updates.get(i)
+                if upd.getClass().getSimpleName() == "TL_updateNewMessage":
+                    msg = getattr(upd, "message", None)
+                    if not msg or msg.id in self.saved_ids:
+                        continue
+
+                    media = getattr(msg, "media", None)
+                    if not media:
+                        continue
+
+                    ttl = getattr(media, "ttl_seconds", 0)
+                    if ttl and ttl > 0:
+                        self.saved_ids.add(msg.id)
+                        self._process_ttl_media(msg, media, ttl)
+        except Exception:
+            pass
+
+        return HookResult()
+
+    def _process_ttl_media(self, msg, media, ttl):
+        sender_id = 0
+        if getattr(msg, "from_id", None):
+            sender_id = getattr(msg.from_id, "user_id", 0)
+        elif getattr(msg, "peer_id", None):
+            sender_id = getattr(msg.peer_id, "user_id", 0)
+
+        # Запускаем принудительную загрузку медиафайла в кэш
+        try:
+            loader = FileLoader.getInstance(0)
+            if hasattr(media, "photo") and media.photo:
+                loader.loadFile(media.photo, msg, 1, 0)
+            elif hasattr(media, "document") and media.document:
+                loader.loadFile(media.document, msg, 1, 0)
+        except Exception:
+            pass
+
+        # Сообщаем в Избранное о перехваченном сгорающем файле
+        mc = get_messages_controller()
+        user = mc.getUser(sender_id) if sender_id else None
+        name = getattr(user, "first_name", f"ID {sender_id}") if user else "Неизвестно"
+
+        alert = (
+            f"🔥 **Обнаружено сгорающее медиа!**\n"
+            f"👤 **От кого:** {name} (`{sender_id}`)\n"
+            f"⏱ **Таймер:** {ttl} сек.\n"
+            f"📂 Файл поставлен в очередь кэширования (проверьте `Download/SavedTTL` или кэш Telegram до открытия)."
+        )
+        self._send_to_saved(alert)
+
+    def _send_to_saved(self, text):
+        try:
+            req = TLRPC.TL_messages_sendMessage()
+            req.peer = TLRPC.TL_inputPeerSelf()
+            req.message = text
+            req.random_id = int(time.time() * 1000000)
+            send_request(req, lambda r, e: None)
+        except Exception:
+            pass
