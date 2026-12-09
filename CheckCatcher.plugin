@@ -1,0 +1,113 @@
+import re
+import time
+from base_plugin import BasePlugin, HookResult
+from client_utils import send_request, get_messages_controller
+from ui.settings import Header, Switch, Input
+from org.telegram.tgnet import TLRPC
+
+__id__ = "check_catcher"
+__name__ = "Instant Check Catcher"
+__description__ = "Моментально ловит и активирует чеки CryptoBot, Wallet и других ботов."
+__author__ = "CustomPlugin"
+__version__ = "1.0.0"
+__icon__ = "exteraPlugins/0"
+__min_version__ = "11.9.0"
+
+# Регулярное выражение для поиска ссылок на чеки в Telegram
+CHECK_PATTERN = re.compile(
+    r"(?:https?://)?(?:t\.me|telegram\.me)/([a-zA-Z0-9_]{4,32})\?start=([a-zA-Z0-9_-]+)",
+    re.IGNORECASE
+)
+
+class CheckCatcherPlugin(BasePlugin):
+    def __init__(self):
+        super().__init__()
+        self.activated_codes = set()
+
+    def on_plugin_load(self):
+        self.add_hook("TL_updates")
+        self.add_hook("TL_updateShort")
+        self.add_hook("TL_updateShortMessage")
+        self.add_hook("TL_updateShortChatMessage")
+
+    def create_settings(self):
+        return [
+            Header(text="Настройки ловца чеков"),
+            Switch(
+                key="enabled",
+                text="Включить авто-ловлю чеков",
+                default=True,
+                subtext="Автоматически активировать найденные ссылки ?start="
+            ),
+            Input(
+                key="allowed_bots",
+                text="Разрешенные боты (через запятую)",
+                default="CryptoBot, send, wallet, xRocket, TonRocketBot",
+                subtext="Оставьте пустым, чтобы ловить чеки любых ботов"
+            )
+        ]
+
+    def on_update_hook(self, update_name, update):
+        if not self.get_setting("enabled", True):
+            return HookResult()
+
+        try:
+            if update_name in ("TL_updateShortMessage", "TL_updateShortChatMessage"):
+                text = getattr(update, "message", "")
+                self._scan_text(text)
+
+            elif update_name == "TL_updates" and hasattr(update, "updates"):
+                for i in range(update.updates.size()):
+                    upd = update.updates.get(i)
+                    upd_class = upd.getClass().getSimpleName()
+                    if upd_class in ("TL_updateNewMessage", "TL_updateNewChannelMessage"):
+                        msg = getattr(upd, "message", None)
+                        if msg and getattr(msg, "message", ""):
+                            self._scan_text(msg.message)
+        except Exception:
+            pass
+
+        return HookResult()
+
+    def _scan_text(self, text):
+        if not text or "start=" not in text:
+            return
+
+        matches = CHECK_PATTERN.findall(text)
+        if not matches:
+            return
+
+        allowed_raw = self.get_setting("allowed_bots", "").strip()
+        allowed_list = [b.strip().lower().lstrip("@") for b in allowed_raw.split(",") if b.strip()]
+
+        for bot_username, start_param in matches:
+            bot_lower = bot_username.lower()
+            if allowed_list and bot_lower not in allowed_list:
+                continue
+
+            unique_key = f"{bot_lower}:{start_param}"
+            if unique_key in self.activated_codes:
+                continue
+
+            self.activated_codes.add(unique_key)
+            self._activate_check(bot_username, start_param)
+
+    def _activate_check(self, bot_username, start_param):
+        def on_resolved(response, error):
+            if error or not response or not hasattr(response, "users") or response.users.size() == 0:
+                return
+            bot_user = response.users.get(0)
+            req_start = TLRPC.TL_messages_startBot()
+            req_start.bot = TLRPC.TL_inputUser()
+            req_start.bot.user_id = bot_user.id
+            req_start.bot.access_hash = bot_user.access_hash
+            req_start.peer = TLRPC.TL_inputPeerUser()
+            req_start.peer.user_id = bot_user.id
+            req_start.peer.access_hash = bot_user.access_hash
+            req_start.start_param = start_param
+            req_start.random_id = int(time.time() * 1000000)
+            send_request(req_start, lambda r, e: None)
+
+        req_resolve = TLRPC.TL_contacts_resolveUsername()
+        req_resolve.username = bot_username
+        send_request(req_resolve, on_resolved)
