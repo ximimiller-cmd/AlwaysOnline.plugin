@@ -1,0 +1,67 @@
+import time
+import threading
+from base_plugin import BasePlugin, HookResult
+from client_utils import send_request
+from ui.settings import Header, Switch, Input
+from org.telegram.tgnet import TLRPC
+
+__id__ = "always_online"
+__name__ = "Always Online"
+__description__ = "Поддерживает статус аккаунта 'в сети' пока запущен клиент."
+__author__ = "CustomPlugin"
+__version__ = "1.0.0"
+__icon__ = "exteraPlugins/0"
+__min_version__ = "11.9.0"
+
+class AlwaysOnlinePlugin(BasePlugin):
+    def __init__(self):
+        super().__init__()
+        self.running = False
+        self.thread = None
+
+    def on_plugin_load(self):
+        self.running = True
+        self.thread = threading.Thread(target=self._online_loop, daemon=True)
+        self.thread.start()
+
+    def on_plugin_unload(self):
+        self.running = False
+
+    def create_settings(self):
+        return [
+            Header(text="Настройки вечного онлайна"),
+            Switch(
+                key="enabled",
+                text="Включить вечный онлайн",
+                default=True,
+                subtext="Автоматически обновлять статус 'в сети'"
+            ),
+            Input(
+                key="interval",
+                text="Интервал обновления (сек)",
+                default="40",
+                subtext="Рекомендуется от 30 до 60 секунд"
+            )
+        ]
+
+    def _online_loop(self):
+        while self.running:
+            try:
+                if self.get_setting("enabled", True):
+                    req = TLRPC.TL_account_updateStatus()
+                    req.offline = False
+                    send_request(req, lambda response, error: None)
+            except Exception:
+                pass
+
+            try:
+                delay = int(self.get_setting("interval", "40"))
+                if delay < 15:
+                    delay = 15
+            except ValueError:
+                delay = 40
+
+            for _ in range(delay):
+                if not self.running:
+                    break
+                time.sleep(1)
