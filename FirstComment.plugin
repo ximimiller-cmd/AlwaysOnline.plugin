@@ -1,0 +1,125 @@
+import time
+from base_plugin import BasePlugin, HookResult
+from client_utils import send_request, get_messages_controller
+from ui.settings import Header, Switch, Input
+from org.telegram.tgnet import TLRPC
+
+__id__ = "first_comment_bot"
+__name__ = "First Comment Auto"
+__description__ = "Автоматически оставляет первый комментарий под новыми постами в каналах."
+__author__ = "CustomPlugin"
+__version__ = "1.0.0"
+__icon__ = "exteraPlugins/0"
+__min_version__ = "11.9.0"
+
+class FirstCommentPlugin(BasePlugin):
+    def __init__(self):
+        super().__init__()
+        self.commented_posts = set()
+
+    def on_plugin_load(self):
+        self.add_hook("TL_updates")
+
+    def create_settings(self):
+        return [
+            Header(text="Настройки авто-комментатора"),
+            Switch(
+                key="enabled",
+                text="Включить авто-комментарии",
+                default=False,
+                subtext="Автоматически писать комментарий под новыми постами"
+            ),
+            Input(
+                key="comment_text",
+                text="Текст комментария",
+                default="Первый! 🔥",
+                subtext="Сообщение, которое будет отправляться под постом"
+            ),
+            Input(
+                key="target_channels",
+                text="ID каналов через запятую (без -100)",
+                default="",
+                subtext="Узнать ID можно через .info. Оставьте пустым для всех каналов"
+            )
+        ]
+
+    def on_update_hook(self, update_name, update):
+        if not self.get_setting("enabled", False):
+            return HookResult()
+
+        if update_name != "TL_updates" or not hasattr(update, "updates"):
+            return HookResult()
+
+        target_raw = self.get_setting("target_channels", "").strip()
+        target_ids = set()
+        for part in target_raw.split(","):
+            clean = part.strip().replace("-100", "")
+            if clean.isdigit():
+                target_ids.add(int(clean))
+
+        try:
+            for i in range(update.updates.size()):
+                upd = update.updates.get(i)
+                if upd.getClass().getSimpleName() == "TL_updateNewChannelMessage":
+                    msg = getattr(upd, "message", None)
+                    if not msg or not getattr(msg, "post", False):
+                        continue
+
+                    peer = getattr(msg, "peer_id", None)
+                    channel_id = getattr(peer, "channel_id", 0) if peer else 0
+                    if not channel_id:
+                        continue
+
+                    if target_ids and channel_id not in target_ids:
+                        continue
+
+                    post_key = f"{channel_id}:{msg.id}"
+                    if post_key in self.commented_posts:
+                        continue
+                    self.commented_posts.add(post_key)
+
+                    self._post_comment(channel_id, msg.id)
+        except Exception:
+            pass
+
+        return HookResult()
+
+    def _post_comment(self, channel_id, msg_id):
+        mc = get_messages_controller()
+        chat = mc.getChat(channel_id)
+        if not chat:
+            return
+
+        input_channel = TLRPC.TL_inputChannel()
+        input_channel.channel_id = channel_id
+        input_channel.access_hash = getattr(chat, "access_hash", 0)
+
+        req_disc = TLRPC.TL_messages_getDiscussionMessage()
+        req_disc.peer = TLRPC.TL_inputPeerChannel()
+        req_disc.peer.channel_id = channel_id
+        req_disc.peer.access_hash = getattr(chat, "access_hash", 0)
+        req_disc.msg_id = msg_id
+
+        def on_discussion_loaded(response, error):
+            if error or not response or not hasattr(response, "messages") or response.messages.size() == 0:
+                return
+            if not hasattr(response, "chats") or response.chats.size() == 0:
+                return
+
+            disc_msg = response.messages.get(0)
+            disc_chat = response.chats.get(0)
+
+            reply_to = TLRPC.TL_inputReplyToMessage()
+            reply_to.reply_to_msg_id = disc_msg.id
+
+            req_send = TLRPC.TL_messages_sendMessage()
+            req_send.peer = TLRPC.TL_inputPeerChannel()
+            req_send.peer.channel_id = disc_chat.id
+            req_send.peer.access_hash = getattr(disc_chat, "access_hash", 0)
+            req_send.reply_to = reply_to
+            req_send.message = self.get_setting("comment_text", "Первый! 🔥")
+            req_send.random_id = int(time.time() * 1000000)
+
+            send_request(req_send, lambda r, e: None)
+
+        send_request(req_disc, on_discussion_loaded)
