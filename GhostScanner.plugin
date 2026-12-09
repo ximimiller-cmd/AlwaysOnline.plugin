@@ -1,0 +1,142 @@
+import time
+from base_plugin import BasePlugin, HookResult, HookStrategy
+from client_utils import send_request, get_last_fragment, get_messages_controller
+from ui.settings import Header, Switch
+from org.telegram.tgnet import TLRPC
+
+__id__ = "ghost_scanner"
+__name__ = "Ghost & Profile Scanner"
+__description__ = "Скрытый просмотр сторис/чатов и сканер данных профиля по команде .info"
+__author__ = "CustomPlugin"
+__version__ = "1.0.0"
+__icon__ = "exteraPlugins/0"
+__min_version__ = "11.9.0"
+
+# База примерных дат регистрации по числовому ID Telegram
+ID_DATES = [
+    (100000000, "2013–2015"),
+    (300000000, "2016"),
+    (500000000, "2017"),
+    (750000000, "2018"),
+    (1000000000, "2019"),
+    (1500000000, "2020"),
+    (2100000000, "2021"),
+    (5300000000, "2022"),
+    (6500000000, "2023"),
+    (7300000000, "2024"),
+    (8000000000, "2025–2026"),
+]
+
+def estimate_reg_date(user_id):
+    if user_id < 0:
+        return "Группа / Канал"
+    for max_id, period in ID_DATES:
+        if user_id <= max_id:
+            return f"~ {period} гг."
+    return "2026 г. или новее"
+
+class GhostScannerPlugin(BasePlugin):
+    def on_plugin_load(self):
+        # Перехватываем отправку сообщений для команды .info
+        self.add_on_send_message_hook()
+        # Перехватываем сетевые запросы для режима невидимки
+        self.add_hook("TL_stories_readStories")
+        self.add_hook("TL_messages_readHistory")
+        self.add_hook("TL_channels_readHistory")
+
+    def create_settings(self):
+        return [
+            Header(text="Режим невидимки (Ghost Mode)"),
+            Switch(
+                key="hide_stories",
+                text="Скрытый просмотр историй",
+                default=True,
+                subtext="Не отображаться в списке просмотревших сторис"
+            ),
+            Switch(
+                key="hide_read",
+                text="Не читать сообщения (без 2 галочек)",
+                default=True,
+                subtext="Блокировать отправку статуса прочтения в чатах"
+            ),
+            Header(text="Сканер профиля"),
+            Switch(
+                key="scanner_enabled",
+                text="Команда .info в чате",
+                default=True,
+                subtext="Отправьте .info в любой чат, чтобы получить досье"
+            )
+        ]
+
+    def pre_request_hook(self, request_name, request):
+        # Блокируем отметку о просмотре историй
+        if request_name == "TL_stories_readStories" and self.get_setting("hide_stories", True):
+            return HookResult(strategy=HookStrategy.CANCEL)
+        
+        # Блокируем отметку о прочтении личных чатов и групп
+        if request_name in ("TL_messages_readHistory", "TL_channels_readHistory") and self.get_setting("hide_read", True):
+            return HookResult(strategy=HookStrategy.CANCEL)
+            
+        return HookResult()
+
+    def on_send_message_hook(self, account, params):
+        if not self.get_setting("scanner_enabled", True):
+            return HookResult()
+
+        msg = getattr(params, "message", "")
+        if not isinstance(msg, str) or msg.strip().lower() != ".info":
+            return HookResult()
+
+        peer_id = getattr(params, "peer", 0)
+        if not peer_id:
+            return HookResult()
+
+        # Заменяем команду .info на результат сканирования
+        report = self._build_user_report(peer_id)
+        params.message = report
+        return HookResult(strategy=HookStrategy.MODIFY, params=params)
+
+    def _build_user_report(self, peer_id):
+        mc = get_messages_controller()
+        if peer_id > 0:
+            user = mc.getUser(peer_id)
+            if not user:
+                return f"🔍 ID: `{peer_id}` (данные не кэшированы)"
+
+            first_name = getattr(user, "first_name", "") or ""
+            last_name = getattr(user, "last_name", "") or ""
+            username = f"@{user.username}" if getattr(user, "username", None) else "отсутствует"
+            phone = f"+{user.phone}" if getattr(user, "phone", None) else "скрыт"
+            dc_id = getattr(user.photo, "dc_id", "неизвестен") if getattr(user, "photo", None) else "нет фото"
+            
+            flags = []
+            if getattr(user, "bot", False): flags.append("Бот")
+            if getattr(user, "premium", False): flags.append("Telegram Premium")
+            if getattr(user, "verified", False): flags.append("Верифицирован")
+            if getattr(user, "scam", False): flags.append("Метка SCAM")
+            if getattr(user, "fake", False): flags.append("Метка FAKE")
+            status_str = ", ".join(flags) if flags else "Обычный аккаунт"
+
+            reg_date = estimate_reg_date(peer_id)
+
+            return (
+                f"🕵️‍♂️ **Досье на профиль:**\n"
+                f"• **Имя:** {first_name} {last_name}\n"
+                f"• **Юзернейм:** {username}\n"
+                f"• **User ID:** `{peer_id}`\n"
+                f"• **Телефон:** `{phone}`\n"
+                f"• **Дата-центр (DC):** `{dc_id}`\n"
+                f"• **Регистрация:** {reg_date}\n"
+                f"• **Статус:** {status_str}"
+            )
+        else:
+            chat_id = abs(peer_id)
+            chat = mc.getChat(chat_id)
+            title = getattr(chat, "title", "Неизвестно") if chat else "Неизвестно"
+            participants = getattr(chat, "participants_count", "?") if chat else "?"
+            return (
+                f"📡 **Информация о чате/канале:**\n"
+                f"• **Название:** {title}\n"
+                f"• **Chat ID:** `{peer_id}`\n"
+                f"• **Участников:** {participants}"
+            )
