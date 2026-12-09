@@ -1,0 +1,129 @@
+import time
+from base_plugin import BasePlugin, HookResult
+from client_utils import send_request, get_messages_controller
+from ui.settings import Header, Switch, Input
+from org.telegram.tgnet import TLRPC
+
+__id__ = "giveaway_joiner"
+__name__ = "Auto Giveaway Joiner"
+__description__ = "Автоматически нажимает на кнопки участия в розыгрышах в каналах."
+__author__ = "CustomPlugin"
+__version__ = "1.0.0"
+__icon__ = "exteraPlugins/0"
+__min_version__ = "11.9.0"
+
+class GiveawayJoinerPlugin(BasePlugin):
+    def __init__(self):
+        super().__init__()
+        self.clicked_msgs = set()
+
+    def on_plugin_load(self):
+        self.add_hook("TL_updates")
+
+    def create_settings(self):
+        return [
+            Header(text="Авто-участие в розыгрышах"),
+            Switch(
+                key="enabled",
+                text="Включить авто-клик по розыгрышам",
+                default=True,
+                subtext="Автоматически нажимать кнопки участия под постами"
+            ),
+            Input(
+                key="keywords",
+                text="Ключевые слова на кнопках (через запятую)",
+                default="участв, забрать, приз, join, giveaway, хочу",
+                subtext="Регистр не важен, поиск идет по части слова"
+            )
+        ]
+
+    def on_update_hook(self, update_name, update):
+        if not self.get_setting("enabled", True):
+            return HookResult()
+
+        if update_name != "TL_updates" or not hasattr(update, "updates"):
+            return HookResult()
+
+        kw_raw = self.get_setting("keywords", "").lower()
+        keywords = [k.strip() for k in kw_raw.split(",") if k.strip()]
+        if not keywords:
+            return HookResult()
+
+        try:
+            for i in range(update.updates.size()):
+                upd = update.updates.get(i)
+                upd_class = upd.getClass().getSimpleName()
+                if upd_class in ("TL_updateNewChannelMessage", "TL_updateNewMessage"):
+                    msg = getattr(upd, "message", None)
+                    if not msg:
+                        continue
+
+                    markup = getattr(msg, "reply_markup", None)
+                    if not markup or not hasattr(markup, "rows"):
+                        continue
+
+                    self._scan_buttons(msg, markup, keywords)
+        except Exception:
+            pass
+
+        return HookResult()
+
+    def _scan_buttons(self, msg, markup, keywords):
+        peer = getattr(msg, "peer_id", None)
+        if not peer:
+            return
+
+        channel_id = getattr(peer, "channel_id", 0)
+        chat_id = getattr(peer, "chat_id", 0)
+        user_id = getattr(peer, "user_id", 0)
+        unique_id = f"{channel_id or chat_id or user_id}:{msg.id}"
+
+        if unique_id in self.clicked_msgs:
+            return
+
+        for r in range(markup.rows.size()):
+            row = markup.rows.get(r)
+            if not hasattr(row, "buttons"):
+                continue
+            for b in range(row.buttons.size()):
+                btn = row.buttons.get(b)
+                btn_text = (getattr(btn, "text", "") or "").lower()
+
+                if any(kw in btn_text for kw in keywords):
+                    # Проверяем, что это callback-кнопка с данными
+                    if hasattr(btn, "data") and btn.data is not None:
+                        self.clicked_msgs.add(unique_id)
+                        self._click_callback_button(peer, msg.id, btn.data, btn_text)
+                        return
+
+    def _click_callback_button(self, peer, msg_id, data, btn_text):
+        mc = get_messages_controller()
+        input_peer = None
+
+        if getattr(peer, "channel_id", 0):
+            cid = peer.channel_id
+            chat = mc.getChat(cid)
+            if chat:
+                input_peer = TLRPC.TL_inputPeerChannel()
+                input_peer.channel_id = cid
+                input_peer.access_hash = getattr(chat, "access_hash", 0)
+        elif getattr(peer, "chat_id", 0):
+            input_peer = TLRPC.TL_inputPeerChat()
+            input_peer.chat_id = peer.chat_id
+        elif getattr(peer, "user_id", 0):
+            uid = peer.user_id
+            user = mc.getUser(uid)
+            if user:
+                input_peer = TLRPC.TL_inputPeerUser()
+                input_peer.user_id = uid
+                input_peer.access_hash = getattr(user, "access_hash", 0)
+
+        if not input_peer:
+            return
+
+        req = TLRPC.TL_messages_getBotCallbackAnswer()
+        req.peer = input_peer
+        req.msg_id = msg_id
+        req.data = data
+
+        send_request(req, lambda r, e: None)
